@@ -1,0 +1,108 @@
+name: D4R NGX Compatibility Build
+
+on:
+  push:
+    branches:
+      - d4r-ngx-compatibility-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: d4r-ngx-compatibility-build
+          submodules: "true"
+
+      - name: Record build source and configuration
+        id: build_info
+        shell: pwsh
+        run: |
+          $sourceCommit = (git rev-parse HEAD).Trim()
+          @(
+            "Source baseline commit: ae7530cf55452d80625bed08e3c2a22bfc89c085"
+            "Build source commit: $sourceCommit"
+            "Applied patch: D4R NGX compatibility patch #70 (fix-nvngx-redirect-carve-out.patch)"
+            "Architecture: Windows x64"
+            "Build configuration: Release"
+            "Plugin API v3: pending verification"
+            "Build result: pending"
+          ) | Set-Content -Path "BUILD_INFO.txt" -Encoding ascii
+
+      - name: Verify Plugin API v3
+        id: plugin_api
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path "plugin_sdk\optiscaler_plugin.h" -Pattern '^\s*#define\s+OPTI_PLUGIN_API_VERSION\s+3\s*$')) {
+            throw "Plugin API v3 verification failed."
+          }
+          (Get-Content "BUILD_INFO.txt") -replace "Plugin API v3: pending verification", "Plugin API v3: verified" |
+            Set-Content -Path "BUILD_INFO.txt" -Encoding ascii
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Build x64 Release DLL
+        id: build
+        shell: pwsh
+        run: |
+          msbuild /m /p:Configuration=Release /p:Platform=x64 . /verbosity:minimal /fl "/flp:logfile=msbuild.log;verbosity=diagnostic"
+          $buildExitCode = $LASTEXITCODE
+          if ($buildExitCode -ne 0) {
+            exit $buildExitCode
+          }
+          if (-not (Test-Path "x64\Release\a\OptiScaler.dll")) {
+            throw "MSBuild succeeded but x64\Release\a\OptiScaler.dll was not produced."
+          }
+
+      - name: Finalize build information
+        if: always()
+        shell: pwsh
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          API_OUTCOME: ${{ steps.plugin_api.outcome }}
+        run: |
+          $result = if ($env:BUILD_OUTCOME -eq "success") {
+            "SUCCESS"
+          } elseif ($env:API_OUTCOME -ne "success") {
+            "NOT RUN (Plugin API v3 verification failed)"
+          } else {
+            "FAILED (see MSBuild log)"
+          }
+          (Get-Content "BUILD_INFO.txt") -replace "Build result: pending", "Build result: $result" |
+            Set-Content -Path "BUILD_INFO.txt" -Encoding ascii
+
+      - name: Package DLL and build information
+        if: success()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+          $dll = "x64\Release\a\OptiScaler.dll"
+          Copy-Item $dll "artifact\OptiScaler.dll"
+          Copy-Item $dll "artifact\dxgi.dll"
+          Copy-Item "msbuild.log" "artifact\msbuild.log"
+          Copy-Item "BUILD_INFO.txt" "artifact\BUILD_INFO.txt"
+
+      - name: Upload DLL artifact
+        if: success()
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: OptiScaler-d4r-ngx-x64-Release
+          path: artifact/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: OptiScaler-d4r-ngx-x64-Release-build-logs
+          path: |
+            msbuild.log
+            BUILD_INFO.txt
+          retention-days: 7
+          if-no-files-found: warn
